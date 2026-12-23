@@ -34,6 +34,14 @@ The native module can be compiled separately. The [asset inventory](ASSETS.md) l
 
 Use the [modding setup guide](https://docs.ficsit.app/satisfactory-modding/latest/Development/BeginnersGuide/project_setup.html) to prepare a matching CSS Unreal Engine and SML starter project. Keep this checkout outside the starter project and avoid duplicate copies of the plugin.
 
+**物流塔 0.3.3 的编译设置**
+
+编译前，在 [SixPort.Build.cs](Source/SixPort/SixPort.Build.cs) 构造函数的 `PCHUsage` 赋值后加一行 `bUseUnity = false;`。这会让引擎单独编译物流塔的每个源文件，避免两个界面模块的 `Language` 和 `Translate` 同名函数在合并编译时报 C2668。仓库保留了 0.3.3 发布时的原始构建文件。此设置只作用于 SixPort。
+
+**Build setting for Logistics Tower 0.3.3**
+
+In the constructor in [SixPort.Build.cs](Source/SixPort/SixPort.Build.cs), add `bUseUnity = false;` immediately after the `PCHUsage` assignment. This compiles each source file separately for SixPort. Combining them can make calls to `Language` and `Translate` ambiguous (C2668). This repository preserves the original 0.3.3 build rules.
+
 在仓库根目录运行 PowerShell。将前两行改为本机安装路径。  
 In PowerShell, set the first two paths for your machine and run from the repository root.
 
