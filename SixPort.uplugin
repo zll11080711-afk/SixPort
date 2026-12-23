@@ -1,0 +1,28 @@
+{
+  "FileVersion": 3,
+  "Version": 0,
+  "VersionName": "0.3.3",
+  "SemVersion": "0.3.3",
+  "GameVersion": "523335 || 588266",
+  "FriendlyName": "物流塔 / Logistics Tower",
+  "Description": "一塔六机，多点配送。基本照抄戴森球物流塔逻辑。 / One tower, six drones, many factories. Inspired by DSP.",
+  "Category": "Modding",
+  "CreatedBy": "Six Port Logistics",
+  "CanContainContent": true,
+  "EnabledByDefault": true,
+  "Installed": false,
+  "Plugins": [
+    {
+      "Name": "SML",
+      "Enabled": true,
+      "SemVersion": ">=3.12.1"
+    }
+  ],
+  "Modules": [
+    {
+      "Name": "SixPort",
+      "Type": "Runtime",
+      "LoadingPhase": "Default"
+    }
+  ]
+}
