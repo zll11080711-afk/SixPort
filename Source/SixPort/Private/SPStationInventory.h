@@ -1,5 +1,6 @@
 #pragma once
 #include "SPStationStyle.h"
+#include "SPRemote.h"
 #include "Resources/FGItemDescriptor.h"
 #include "Engine/Texture2D.h"
 #include "UObject/StrongObjectPtr.h"
@@ -72,14 +73,12 @@ inline View StackIcon(Kind Type,int32 Amount)
     }
     return Canvas;
 }
-enum class Bin:uint8 { Backpack, Storage, Fuel, Auto };
 struct FSlotRef
 {
     Bin Source=Bin::Backpack;
     int32 Slot=-1;
     Kind Type;
 };
-enum class Action:uint8 { Stack, All, Drop, Half, Split };
 using FMove=TFunction<void(const FSlotRef&,Bin,int32,Action)>;
 
 class FStationDrag final:public FDragDropOperation

@@ -4,17 +4,17 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 void RunSixPortEditorAudit();
-class FSixPortModule final : public FDefaultModuleImpl
+#endif
+
+class FSixPortModule final : public IModuleInterface
 {
 public:
     virtual void StartupModule() override
     {
-        if(FParse::Param(FCommandLine::Get(),TEXT("AuditSixPort")))
+#if WITH_EDITOR
+        if (FParse::Param(FCommandLine::Get(), TEXT("AuditSixPort")))
             FCoreDelegates::OnPostEngineInit.AddStatic(&RunSixPortEditorAudit);
+#endif
     }
 };
 IMPLEMENT_MODULE(FSixPortModule, SixPort)
-#else
-IMPLEMENT_MODULE(FDefaultModuleImpl, SixPort)
-#endif
-

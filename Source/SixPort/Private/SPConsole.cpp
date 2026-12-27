@@ -1,8 +1,10 @@
 #include "SPLogisticsTower.h"
 #include "SPStationInventory.h"
+#include "SPOutletMap.h"
 #include "SPAssets.h"
 #include "FGCharacterPlayer.h"
-#include "FGInventoryLibrary.h"
+#include "FGFactoryConnectionComponent.h"
+#include "FGPlayerController.h"
 #include "Registry/ModContentRegistry.h"
 #include "Engine/World.h"
 #include "Engine/GameViewportClient.h"
@@ -83,7 +85,10 @@ public:
         if(!T || !Pilot.IsValid()) return;
         bSender=T->bSender;
         bFluid=T->bLiquid;
-        BuildPanel(!bSender && !T->KindRequested && !T->Contents && (!T->Warehouse || T->Warehouse->IsEmpty()));
+        if(IsOutletPanel())
+            for(int32 i=SixPort::Bays-1;i>=0;--i)
+                if(T->OutletFilters.IsValidIndex(i) && T->OutletFilters[i]) {SelectedOutlet=i;break;}
+        BuildPanel(!bSender && bFluid && !T->KindRequested && !T->Contents);
     }
     void BuildPanel(bool Picker)
     {
@@ -96,8 +101,8 @@ public:
             +SHorizontalBox::Slot().AutoWidth().Padding(3,0,11,0)
                 [SNew(SBox).WidthOverride(346)
                     [SNew(SVerticalBox)
-                        +SVerticalBox::Slot().FillHeight(1)[Flights()]
-                        +SVerticalBox::Slot().AutoHeight().Padding(0,4,0,0)[High(205,bSender?FuelPanel():TargetPanel())]]]
+                        +SVerticalBox::Slot().FillHeight(1)[IsOutletPanel()?OutletBoard():Flights()]
+                        +SVerticalBox::Slot().AutoHeight().Padding(0,4,0,0)[High(205,bSender?FuelPanel():(bFluid?TargetPanel():OutletSettings()))]]]
             +SHorizontalBox::Slot().FillWidth(1).Padding(0,0,5,0)
                 [SNew(SVerticalBox)
                     +SVerticalBox::Slot().FillHeight(1)[MainPanel()]
@@ -185,6 +190,50 @@ private:
     FGrid Bag,Stock,Fuel;
     float Delay=0.f;
     double ConfirmClearUntil=0.,NoticeUntil=0.;
+    friend class ASPLogisticsTower;
+    TOptional<int32> DragChannel,DragTarget;
+    void Feedback(ESPResult Code)
+    {
+        using R=ESPResult;
+        switch(Code)
+        {
+        case R::Done: return;
+        case R::Busy: Notice(Language(TEXT("换货前请等待航次结束，清空储罐和外部管网。"),TEXT("Wait for flights to finish and empty the tank and pipe network.")));break;
+        case R::Space: Notice(Language(TEXT("无法转移，请检查剩余空间。"),TEXT("Cannot transfer. Check available space.")));break;
+        case R::Fuel: Notice(Language(TEXT("这种物品不能作为无人机燃料。"),TEXT("Drones cannot use this fuel.")));break;
+        case R::Pipe: Notice(Language(TEXT("请用管道输入流体。"),TEXT("Supply fluids through the pipes.")));break;
+        case R::Cargo: Notice(Language(TEXT("该物品不能装入货仓。"),TEXT("This item cannot be shipped.")));break;
+        case R::Receiver: Notice(Language(TEXT("接收塔只接收无人机送来的货物。"),TEXT("Only drones can supply receiving towers.")));break;
+        case R::Swap: Notice(Language(TEXT("无法交换，请拖到空格或同类物品上。"),TEXT("Drop onto an empty slot or a matching item.")));break;
+        case R::Split: Notice(Language(TEXT("无法拆分，请检查空格和数量。"),TEXT("Cannot split. Check the amount and free slots.")));break;
+        case R::InFlight: Notice(Language(TEXT("请等待航次结束后再清空储罐。"),TEXT("Wait for active flights to finish before flushing.")));break;
+        case R::Flush: Notice(Language(TEXT("储罐已清空。换货前请排空相连的管网。"),TEXT("Tank empty. Flush connected pipes before switching fluids.")));break;
+        default: Notice(Language(TEXT("无法应用更改，请靠近物流塔并检查当前设置。"),TEXT("Move closer to the tower and check its current settings.")));break;
+        }
+    }
+    bool Issue(const FSPTowerEdit& Edit)
+    {
+        if(!Node.IsValid() || !Pilot.IsValid())return false;
+        if(Node->HasAuthority()) {
+            const auto Result=Node->ApplyEdit(Pilot.Get(),Edit);
+            Feedback(Result);
+            return Result==ESPResult::Done || Result==ESPResult::Flush;
+        }
+        auto* PC=Cast<AFGPlayerController>(Pilot->GetController());
+        if(auto* Link=PC?PC->GetRemoteCallObjectOfClass<USPTowerCommands>():nullptr) {
+            Link->Submit(Node.Get(),Edit);
+            return true;
+        }
+        Feedback(ESPResult::Changed);
+        return false;
+    }
+    bool Issue(ESPControl Op,int32 V=0,Kind Item=nullptr,int32 Index=0)
+    {
+        FSPTowerEdit Edit;
+        Edit.Op=Op; Edit.Value=V; Edit.Item=Item; Edit.Index=Index;
+        return Issue(Edit);
+    }
+    #include "SPOutletPanel.inl"
 
     void Close(){if(Node.IsValid())Node->CloseConsole();}
     void Notice(const FString& S,float Duration=3.f)
@@ -195,6 +244,7 @@ private:
     }
     FString Tip() const
     {
+        if(IsOutletPanel())return Language(TEXT("面对控制面板，点击图中对应的出口选货。相同货物共用库存目标。目标设为 0 可只出货、不补货。"),TEXT("Face the control panel and click an outlet to choose cargo. Same items share a target. Set it to 0 to drain stock."));
         if(!bSender)return Language(TEXT("关闭自动请求可暂停补货。取消接收会移除选品，未卸货的无人机带货返航。"),TEXT("Turn off requests to pause. Cancel a request to clear the selection and return undelivered cargo."));
         if(bFluid)return Language(TEXT("拖入燃料舱或按 Shift + 左键补给一组，Ctrl + 左键补给同类。流体由管道输送。"),TEXT("Drag to fuel or Shift-click for one stack, Ctrl-click for all of a kind. Use pipes for fluids."));
         return Language(TEXT("Shift + 左键转移一组，Ctrl + 左键转移同类。燃料默认补给，拖进货仓可作为货物运输。"),TEXT("Shift-click for one stack, Ctrl-click for all of a kind. Drag fuel to storage to ship it as cargo."));
@@ -219,16 +269,24 @@ private:
     View Identity()
     {
         auto Name=SNew(SEditableTextBox).Style(EditStyle())
-            .Text(Txt(Node->StationName.IsEmpty()?TowerLabel(Node.Get()):Node->StationName))
-            .SelectAllTextWhenFocused(true)
-            .OnTextChanged_Lambda([this](const FText& V){
-                if(Node.IsValid())Node->StationName=V.ToString().TrimStartAndEnd().Left(48);
+            .Text_Lambda([this]{
+                return Node.IsValid()?Txt(Node->StationName.IsEmpty()?TowerLabel(Node.Get()):Node->StationName):FText::GetEmpty();
+            }).SelectAllTextWhenFocused(true)
+            .OnTextCommitted_Lambda([this](const FText& V,ETextCommit::Type Commit){
+                if(!Node.IsValid() || Commit==ETextCommit::OnCleared) return;
+                FSPTowerEdit Edit;
+                Edit.Op=ESPControl::Name;
+                Edit.Text=V.ToString().TrimStartAndEnd().Left(48);
+                if(Edit.Text!=Node->StationName && !(Node->StationName.IsEmpty() && Edit.Text==TowerLabel(Node.Get()))) Issue(Edit);
             });
         auto Channel=SNew(SSpinBox<int32>).Style(NumberStyle()).Font(Font(15))
-            .MinValue(0).MaxValue(9999).Value(Node->Channel)
+            .MinValue(0).MaxValue(9999).Value_Lambda([this]{return DragChannel.Get(Node.IsValid()?Node->Channel:0);})
             .ToolTipText(Translate(TEXT("只与同一频道的塔配送"),TEXT("Only connects to towers on this channel")))
-            .OnValueChanged_Lambda([this](int32 V){
-                if(Node.IsValid() && Node->Channel!=V){Node->Channel=V; Node->Waiting.Reset();}
+            .OnBeginSliderMovement_Lambda([this]{if(Node.IsValid()) DragChannel=Node->Channel;})
+            .OnValueChanged_Lambda([this](int32 V){if(DragChannel.IsSet()) DragChannel=V;})
+            .OnValueCommitted_Lambda([this](int32 V,ETextCommit::Type){
+                DragChannel.Reset();
+                if(Node.IsValid() && Node->Channel!=V) Issue(ESPControl::Channel,V);
             });
         auto Lane=[](FString Title,View Control)->View{
             return SNew(SVerticalBox)
@@ -310,7 +368,7 @@ private:
                 [Box(Grey(21),Middle(Grid(Fuel,Bin::Fuel,47.f,6)),FMargin(3),true)]
             +SVerticalBox::Slot().AutoHeight()[High(27,Middle(Text(Language(TEXT("正面左侧带口或背包补给"),TEXT("Front left belt or inventory")),12,Light)))]
             +SVerticalBox::Slot().FillHeight(1).Padding(0,8,0,0)[Button(Language(TEXT("召回并暂停"),TEXT("Recall and pause")),Symbol::Return,[this]{
-                if(Node.IsValid()){Node->RecallAll(); Refresh();Notice(Language(TEXT("已暂停派单，未交货的无人机将带货返航。"),TEXT("Orders paused. Undelivered cargo will return with the drones.")));}
+                if(Issue(ESPControl::Recall)){Refresh();Notice(Language(TEXT("已暂停派单，未交货的无人机将带货返航。"),TEXT("Orders paused. Undelivered cargo will return with the drones.")));}
             })];
         return Panel(Finish::Foot,Tray,FMargin(22,15,22,18));
     }
@@ -327,10 +385,10 @@ private:
             +SHorizontalBox::Slot().FillWidth(1).Padding(0,0,9,0)
             [SAssignNew(TargetInput,SSpinBox<int32>).Style(NumberStyle()).Font(Font(16))
                 .MinValue(0).MaxValue_Lambda([this]()->TOptional<int32>{return MaxRequest();})
-                .Value(Node->Target/Unit())
-                .OnValueChanged_Lambda([this](int32 V){
-                    if(Node.IsValid()) Node->Target=FMath::Clamp(V,0,MaxRequest())*Unit();
-                })]
+                .Value_Lambda([this]{return DragTarget.Get(Node.IsValid()?Node->Target/Unit():0);})
+                .OnBeginSliderMovement_Lambda([this]{if(Node.IsValid()) DragTarget=Node->Target/Unit();})
+                .OnValueChanged_Lambda([this](int32 V){if(DragTarget.IsSet()) DragTarget=V;})
+                .OnValueCommitted_Lambda([this](int32 V,ETextCommit::Type){DragTarget.Reset();SetTarget(V);})]
             +SHorizontalBox::Slot().AutoWidth()[Fixed(99,35,Button(Language(TEXT("最大"),TEXT("Max")),Symbol::Dial,[this]{SetTarget(MaxRequest());}))];
         auto Heading=SNew(SHorizontalBox)
             +SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)[Text(Language(TEXT("接收货物"),TEXT("Requested item")),13,Light)]
@@ -340,9 +398,9 @@ private:
                 .OnClicked_Lambda([this]{
                     if(Node.IsValid() && Node->KindRequested)
                     {
-                        Node->CancelRequest();
+                        if(!Issue(ESPControl::Cancel,0,Node->KindRequested))return FReply::Handled();
                         ConfirmClearUntil=0.;
-                        SetTarget(0);ShowPicker(false);Refresh();
+                        ShowPicker(false);Refresh();
                         Notice(Language(TEXT("已取消接收。未交货的无人机将返航，已有库存保留。"),TEXT("Request cancelled. Undelivered goods will return. Stored cargo is kept.")));
                     }
                     return FReply::Handled();
@@ -361,9 +419,9 @@ private:
     int32 MaxRequest() const{return Node.IsValid() && Node->KindRequested?Node->StockLimit(Node->KindRequested)/Unit():0;}
     void SetTarget(int32 Number)
     {
-        if(!TargetInput || !Node.IsValid())return;
-        Node->Target=FMath::Clamp(Number,0,MaxRequest())*Unit();
-        TargetInput->SetValue(Node->Target/Unit());
+        if(!Node.IsValid() || !Node->KindRequested)return;
+        const int32 Goal=FMath::Clamp(Number,0,MaxRequest())*Unit();
+        if(Goal!=Node->Target) Issue(ESPControl::Target,Goal,Node->KindRequested);
     }
     View Backpack()
     {
@@ -387,9 +445,9 @@ private:
     {
         return Button(Language(TEXT("排序"),TEXT("Sort")),Symbol::Sort,[this,Where]{
             if(!Node.IsValid() || !Pilot.IsValid())return;
-            auto* Inv=Where==Bin::Backpack?Pilot->GetInventory():Node->Warehouse.Get();
-            if(!Inv || Inv->IsLocked())return;
-            {FScopeLock Guard(&Node->StockLock);Inv->SortInventory();}
+            FSPTowerEdit Edit;
+            Edit.Op=ESPControl::Sort; Edit.Source=uint8(Where);
+            Issue(Edit);
             Refresh();
         });
     }
@@ -397,13 +455,6 @@ private:
     {
         if(Place==Bin::Backpack)return Pilot->GetInventory();
         return Place==Bin::Fuel?Node->FuelStore.Get():Node->Warehouse.Get();
-    }
-    bool Accepts(Bin Place,const FInventoryStack& Stack) const
-    {
-        if(Place==Bin::Backpack)return true;
-        if(!bSender || Stack.Item.HasState())return false;
-        const auto Type=Stack.Item.GetItemClass();
-        return Place==Bin::Fuel?Node->Fuels.Contains(Type):(!bFluid && Node->AcceptsCargo(Type));
     }
     void EndSplit()
     {
@@ -436,83 +487,27 @@ private:
     void SplitStack(const FSlotRef& Cell,int32 Amount=0)
     {
         if(!Node.IsValid() || !Pilot.IsValid())return;
-        {
-            FScopeLock Lock(&Node->StockLock);
+        if(Amount<0) {
             auto* From=Inventory(Cell.Source);
             FInventoryStack St;
-            if(!From || From->IsLocked() || !From->GetStackFromIndex(Cell.Slot,St) || St.Item.GetItemClass()!=Cell.Type)return;
-            if(!From->CanSplitStackAtIdx(Cell.Slot) || Amount>=St.NumItems)
-            {
-                Notice(Language(TEXT("无法拆分，请检查空格和数量。"),TEXT("Cannot split. Check the amount and free slots.")));return;
-            }
-            if(Amount<0){StartSplit(Cell,St.NumItems);return;}
-            From->SplitStackAtIdx(Cell.Slot,Amount?Amount:St.NumItems/2);
+            if(From && From->GetStackFromIndex(Cell.Slot,St) && St.Item.GetItemClass()==Cell.Type && St.NumItems>1)
+                StartSplit(Cell,St.NumItems);
+            return;
         }
-        Refresh();
+        FSPTowerEdit Edit;
+        Edit.Op=ESPControl::Split;Edit.Source=uint8(Cell.Source);Edit.Index=Cell.Slot;
+        Edit.Item=Cell.Type;Edit.Value=Amount;
+        Issue(Edit);Refresh();
     }
     void MoveStack(const FSlotRef& Cell,Bin End,int32 TargetSlot,Action How)
     {
-        if(!Node.IsValid() || !Pilot.IsValid() || !Node->HasAuthority() || !Cell.Type)return;
+        if(!Node.IsValid() || !Pilot.IsValid() || !Cell.Type)return;
         if(How==Action::Half || How==Action::Split){SplitStack(Cell,How==Action::Split?-1:0);return;}
-        if(End==Bin::Auto)End=Node->Fuels.Contains(Cell.Type)?Bin::Fuel:Bin::Storage;
-        const bool Local=Cell.Source==End;
-        if(Local && (TargetSlot<0 || Cell.Slot==TargetSlot))return;
-        bool Moved=false;
-        {
-            FScopeLock Guard(&Node->StockLock);
-            auto* From=Inventory(Cell.Source);
-            auto* To=Inventory(End);
-            FInventoryStack St;
-            if(!From || From->IsLocked() || !From->GetStackFromIndex(Cell.Slot,St) ||
-                !St.HasItems() || St.Item.GetItemClass()!=Cell.Type)return;
-            if(!Local && (!To || !Accepts(End,St)))
-            {
-                if(!bSender)Notice(Language(TEXT("接收塔只接收无人机送来的货物。"),TEXT("Only drones can supply receiving towers.")));
-                else if(End==Bin::Fuel)Notice(Language(TEXT("这种物品不能作为无人机燃料。"),TEXT("Drones cannot use this fuel.")));
-                else if(bFluid)Notice(Language(TEXT("请用管道输入流体。"),TEXT("Supply fluids through the pipes.")));
-                else Notice(Language(TEXT("该物品不能装入货仓。"),TEXT("This item cannot be shipped.")));
-                return;
-            }
-            if(!To || To->IsLocked())return;
-            if(How==Action::Drop)
-            {
-                if(TargetSlot<0 || TargetSlot>=To->GetSizeLinear())return;
-                FInventoryStack Other;
-                const bool Occupied=To->GetStackFromIndex(TargetSlot,Other) && Other.HasItems();
-                // A native drag can swap unlike stacks. Check the reverse direction too.
-                if(!Local && Occupied && Other.Item.GetItemClass()!=Cell.Type && !Accepts(Cell.Source,Other))
-                {
-                    Notice(Language(TEXT("无法交换，请拖到空格或同类物品上。"),TEXT("Drop onto an empty slot or a matching item.")));return;
-                }
-                if(!Occupied && !St.Item.HasState())
-                {
-                    // Empty unrestricted slots have no descriptor to infer their size from.
-                    const int32 Added=To->AddStackToIndex(TargetSlot,St,true,From);
-                    if(Added>0){From->RemoveFromIndex(Cell.Slot,Added,To);Moved=true;}
-                }
-                else Moved=UFGInventoryLibrary::MoveInventoryItem(From,Cell.Slot,To,TargetSlot);
-            }
-            else
-            {
-                auto Send=[&](int32 Id,const FInventoryStack& Stack){
-                    const int32 Added=To->AddStack(Stack,true);
-                    if(Added>0){From->RemoveFromIndex(Id,Added,To);Moved=true;}
-                    return Added==Stack.NumItems;
-                };
-                if(Send(Cell.Slot,St) && How==Action::All)
-                {
-                    for(int32 i=0;i<From->GetSizeLinear();++i)
-                    {
-                        FInventoryStack Other;
-                        if(i==Cell.Slot || !From->GetStackFromIndex(i,Other) || !Other.HasItems() ||
-                            Other.Item.GetItemClass()!=Cell.Type || !Accepts(End,Other))continue;
-                        if(!Send(i,Other))break;
-                    }
-                }
-            }
-        }
-        if(Moved)NoticeUntil=0.;
-        else Notice(Language(TEXT("无法转移，请检查剩余空间。"),TEXT("Cannot transfer. Check available space.")));
+        if(Cell.Source==End && (TargetSlot<0 || Cell.Slot==TargetSlot))return;
+        FSPTowerEdit Edit;
+        Edit.Op=ESPControl::Move;Edit.Source=uint8(Cell.Source);Edit.Index=Cell.Slot;Edit.Item=Cell.Type;
+        Edit.End=uint8(End);Edit.Value=TargetSlot;Edit.How=uint8(How);
+        if(Issue(Edit)) NoticeUntil=0.;
         Refresh();
     }
     View MainPanel()
@@ -578,14 +573,7 @@ private:
             return;
         }
         ConfirmClearUntil=0.;
-        Node->ResetTank();
-        if(Node->KindRequested || Node->Contents>0)
-            Notice(Language(TEXT("请等待航次结束后再清空储罐。"),TEXT("Wait for active flights to finish before flushing.")));
-        else
-        {
-                if(!bSender) SetTarget(0);
-            Notice(Language(TEXT("储罐已清空。换货前请排空相连的管网。"),TEXT("Tank empty. Flush connected pipes before switching fluids.")));
-        }
+        Issue(ESPControl::Flush,0,Node->OutputKind());
         Refresh();
     }
     View Controls()
@@ -594,7 +582,7 @@ private:
         OnLabel=Text(Language(TEXT("开"),TEXT("On")),13,Orange);
         auto Switch=SNew(SButton).ButtonStyle(FCoreStyle::Get(),"NoBorder").ContentPadding(FMargin(0))
             .OnClicked_Lambda([this]{
-                if(Node.IsValid()){Node->bStopOrders=!Node->bStopOrders;Refresh();}
+                if(Node.IsValid()){Issue(ESPControl::Pause,!Node->bStopOrders);Refresh();}
                 return FReply::Handled();
             })
             .ToolTipText(Translate(TEXT("暂停后，已派出的无人机继续执行原航次。"),TEXT("Pausing stops new orders. Drones already in flight complete their trips.")))
@@ -606,7 +594,9 @@ private:
         Body->AddSlot().AutoHeight()[Caption(bSender?Language(TEXT("自动派单"),TEXT("Automatic dispatch")):Language(TEXT("自动请求"),TEXT("Automatic requests")))];
         auto Row=SNew(SHorizontalBox);
         Row->AddSlot().FillWidth(1).VAlign(VAlign_Center).HAlign(HAlign_Center)[Switch];
-        if(!bSender)
+        if(IsOutletPanel())
+            Row->AddSlot().AutoWidth().VAlign(VAlign_Center)[Fixed(169,36,FillOutletsButton())];
+        else if(!bSender)
             Row->AddSlot().AutoWidth().VAlign(VAlign_Center)[Fixed(163,36,Button(Language(TEXT("选择货物"),TEXT("Choose item")),Symbol::Search,
                 [this]{ShowPicker(Pages->GetActiveWidgetIndex()!=1);}))];
         Body->AddSlot().FillHeight(1).VAlign(VAlign_Center)[Row];
@@ -632,7 +622,7 @@ private:
         auto Title=SNew(SHorizontalBox)
             +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[Mark(Symbol::Search,23)]
             +SHorizontalBox::Slot().FillWidth(1).Padding(9,0).VAlign(VAlign_Center)
-            [Text(bFluid?Language(TEXT("选择流体"),TEXT("Select a fluid")):Language(TEXT("选择货物"),TEXT("Select cargo")),15)]
+            [IsOutletPanel()?View(Field(OutletPickerLabel,14,Orange,true)):View(Text(Language(TEXT("选择流体"),TEXT("Select a fluid")),15))]
             +SHorizontalBox::Slot().AutoWidth()[Fixed(106,34,Button(Language(TEXT("返回"),TEXT("Back")),Symbol::Return,[this]{ShowPicker(false);}))];
         Main->AddSlot().AutoHeight()[Title];
         Main->AddSlot().AutoHeight().Padding(0,10,0,11)[High(36,SAssignNew(SearchInput,SEditableTextBox)
@@ -691,7 +681,7 @@ private:
             auto Line=SNew(SHorizontalBox)
                 +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[Fixed(41,41,Box(Grey(201),Picture(Pair.Value),FMargin(2),true))]
                 +SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center).Padding(11,0)[Text(Pair.Key,13)];
-            if(Pair.Value==Node->KindRequested)
+            if(Pair.Value==CurrentKind())
                 Line->AddSlot().AutoWidth().VAlign(VAlign_Center)[Mark(Symbol::Inbound,20)];
             Choices->AddSlot().Padding(0,2,4,2)[High(51,
                 SNew(SButton).ButtonStyle(&Style).ContentPadding(FMargin(5,0))
@@ -702,14 +692,13 @@ private:
     void Choose(Kind Item)
     {
         if(!Node.IsValid())return;
-        if(Item==Node->KindRequested){ShowPicker(false);return;}
-        if(Node->SetRequest(Item))
+        if(Item==CurrentKind()){ShowPicker(false);return;}
+        if(IsOutletPanel()){AssignOutlet(Item);return;}
+        if(Issue(ESPControl::Request,0,Item))
         {
-            SetTarget(MaxRequest());ShowPicker(false);
+            ShowPicker(false);
             Notice(Language(TEXT("已选择  "),TEXT("Requesting  "))+NameOf(Item));Refresh();
         }
-        else Notice(bFluid?Language(TEXT("换货前请等待航次结束，清空储罐和外部管网。"),TEXT("Wait for flights to finish and empty the tank and pipe network.")):
-            Language(TEXT("换货前请等待在途货物送达并取空货仓。"),TEXT("Wait for incoming flights and empty the warehouse first.")));
     }
     void Refresh()
     {
@@ -721,7 +710,7 @@ private:
         Stock.Read(T->Warehouse,T->Fuels);
         Fuel.Read(T->FuelStore,T->Fuels);
         BagCount->SetText(Txt(FString::Printf(TEXT("%d / %d"),Bag.Used,Bag.Cells.Num())));
-        const bool Online=T->Running();
+        const bool Online=T->HasAuthority()?T->Running():T->bRemoteOnline;
         PowerState->SetText(Online?Txt(TEXT("100 MW")):Translate(TEXT("未供电"),TEXT("Offline")));
         PowerState->SetColorAndOpacity(Online?Orange:Light);
         UpdateSwitch(!T->bStopOrders);
@@ -753,6 +742,11 @@ private:
                 Stage=Active?Language(TEXT("已占用"),TEXT("Reserved")):Language(TEXT("空闲"),TEXT("Free"));
             }
             Away+=Active?1:0;
+            if(IsOutletPanel())
+            {
+                Lamps[i]->SetBorderBackgroundColor(Active?Orange:Grey(100));
+                continue;
+            }
             Labels[i]->SetText(Txt(Stage));
             Labels[i]->SetColorAndOpacity(Active?Orange:White);
             if(PadHints[i]!=Hint)
@@ -767,6 +761,7 @@ private:
         FString Status;
         if(T->bStopOrders)Status=Language(TEXT("已暂停新订单"),TEXT("New orders paused"));
         else if(!Online)Status=Language(TEXT("请检查供电和待机开关"),TEXT("Check power and standby"));
+        else if(IsOutletPanel())Status=OutletStatus(Away);
         else if(!bSender && !T->KindRequested && (T->Contents>0 || Stock.Units>0))Status=Language(TEXT("接收已取消，剩余库存继续输出"),TEXT("Request cancelled. Stored goods still available."));
         else if(!bSender && !T->KindRequested) Status=Language(TEXT("请先选择接收货物"),TEXT("Choose an item to receive"));
         else if(bSender && T->bNeedsFuel)Status=Language(TEXT("往返燃料不足"),TEXT("Insufficient fuel for a round trip"));
@@ -795,13 +790,14 @@ private:
             Fill->SetHeightOverride(282.f*Portion);
             FluidCount->SetText(Txt(FString::Printf(TEXT("%.1f %%"),Portion*100.f)));
         }
-        if(Shown!=T->KindRequested || (bFluid && TankItem!=T->OutputKind()) || !bKindInitialized)
+        if(IsOutletPanel()) RefreshOutlets();
+        if(Shown!=CurrentKind() || (bFluid && TankItem!=T->OutputKind()) || !bKindInitialized)
         {
-            bKindInitialized=true;Shown=T->KindRequested;
+            bKindInitialized=true;Shown=CurrentKind();
             if(TargetName)
             {
                 CancelButton->SetEnabled(Shown!=nullptr);
-                TargetName->SetText(Txt(NameOf(Shown)));
+                TargetName->SetText(Txt(!Shown && IsOutletPanel()?Language(TEXT("点击选择货物"),TEXT("Choose cargo")):NameOf(Shown)));
                 TargetIcon->SetContent(Shown?Picture(Shown):Middle(Mark(bFluid?Symbol::Water:Symbol::Cargo,30,Light)));
             }
             if(bFluid)
@@ -825,6 +821,10 @@ private:
     bool bKindInitialized=false;
 };
 
+void ASPLogisticsTower::ReportEdit(ESPResult Result)
+{
+    if(Console.IsValid())Console->Feedback(Result);
+}
 void ASPLogisticsTower::OpenConsole(AFGCharacterPlayer* Player)
 {
     if(Console.IsValid() || !Player || !GetWorld()) return;

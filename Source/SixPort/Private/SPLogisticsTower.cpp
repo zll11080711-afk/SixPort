@@ -56,6 +56,7 @@ ASPLogisticsTower::ASPLogisticsTower()
     Space(1480,1480,1250,2100,false);
     Space(1980,2040,2100,3210,false);
     PowerSocket=CreateDefaultSubobject<UFGPowerConnectionComponent>(TEXT("PowerConnection"));
+    Tags.AddUnique(TEXT("SkyRelay.Consumer"));
     PowerSocket->SetupAttachment(GetRootComponent());
     // The native wall connector points along +X. Seat it upright on the front ledge.
     PowerHousing=CreateDefaultSubobject<UStaticMeshComponent>(TEXT("PowerHousing"));
@@ -65,6 +66,7 @@ ASPLogisticsTower::ASPLogisticsTower()
     PowerHousing->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     PowerSocket->SetRelativeLocation(FVector(545,735,516));
     SetSetting<FIntProperty>(PowerSocket,TEXT("mMaxNumConnectionLinks"),1);
+    SetSetting<FBoolProperty>(PowerSocket,TEXT("mAllowDaisyChaining"),true);
     SetSetting<FBoolProperty>(this,TEXT("mIsUseable"),true);
     SetSetting<FFloatProperty>(this,TEXT("mPowerConsumption"),100.f);
     MaxRenderDistance=-1.f;
@@ -74,20 +76,29 @@ ASPSolidReceiver::ASPSolidReceiver(){ InitializeTower(false,false); }
 ASPLiquidSender::ASPLiquidSender(){ InitializeTower(true,true); }
 ASPLiquidReceiver::ASPLiquidReceiver(){ InitializeTower(false,true); }
 
-void ASPLogisticsTower::InitializeTower(bool bSupply,bool bFluid)
+void ASPLogisticsTower::RefreshLabels()
 {
-    bSender=bSupply;
-    bLiquid=bFluid;
     mDisplayName=bSender?
         (bLiquid?Translate(TEXT("流体发送塔"),TEXT("Fluid Dispatch Tower")):Translate(TEXT("固体发送塔"),TEXT("Solid Dispatch Tower"))):
         (bLiquid?Translate(TEXT("流体接收塔"),TEXT("Fluid Receiving Tower")):Translate(TEXT("固体接收塔"),TEXT("Solid Receiving Tower")));
     if(bLiquid)
         mDescription=bSender?
-            Translate(TEXT("自带六架无人机。液体和气体直接接管，一塔一种。正面左侧的独立带口补给燃料。"),TEXT("Includes six drones. Pipe in one liquid or gas. Refuel via the front left belt.")):
-            Translate(TEXT("选择一种液体或气体，设置目标库存和频道。六个管口均可出料。"),TEXT("Select one liquid or gas, target stock and channel. All six pipe ports supply it."));
+            Translate(TEXT("自带六架无人机，单塔供送一种液体或气体。自动向同频道的流体接收塔补液。\n占地 2×2 地基，耗电 100 MW（兼容《无线供电》）。正面左侧传送带口补给燃料，其余六个管道口均可进液。"),
+                      TEXT("Includes six drones to dispatch one liquid or gas to matching Fluid Receiving Towers on the same channel.\nFits 2×2 foundations, 100 MW (optional wireless power). Refuel via the front-left belt; pipe fluid into any of the six pipe ports.")):
+            Translate(TEXT("设置流体种类、频道与目标库存，自动向同频道的流体发送塔请求补给。\n占地 2×2 地基，耗电 100 MW（兼容《无线供电》）。六个管道口均可出液。"),
+                      TEXT("Choose one liquid or gas, channel and target stock to request deliveries from matching Fluid Dispatch Towers.\nFits 2×2 foundations, 100 MW (optional wireless power). All six pipe ports output fluid."));
     else mDescription=bSender?
-        Translate(TEXT("自带六架无人机。正面左侧接燃料，另外三面进货。自动为同频道的接收塔补货。"),TEXT("Includes six drones. Fuel enters at the front left and cargo on the other three sides. Supplies matching receivers.")):
-        Translate(TEXT("在面板选择货物、目标库存和频道。六个泊位独立接货，三个侧面出货。"),TEXT("Select a resource, target stock and channel. Six visitor berths and six output ports."));
+        Translate(TEXT("自带六架无人机，可混存多种固体货物。自动向同频道缺货的固体接收塔派机补货。\n占地 2×2 地基，耗电 100 MW（兼容《无线供电》）。正面左侧口补给燃料，其余六个传送带口进货。"),
+                  TEXT("Includes six drones and mixed solid storage. Automatically dispatches cargo to matching Solid Receiving Towers on the same channel.\nFits 2×2 foundations, 100 MW (optional wireless power). Refuel via the front-left port; feed cargo on the other six belt inputs.")):
+        Translate(TEXT("点击俯视图上的六个出料口分别指定货物（最多六种），自动向同频道发送塔请求补货。重复指定同种货物共用库存目标。\n占地 2×2 地基，耗电 100 MW（兼容《无线供电》）。无人机在发送塔补给燃料。"),
+                  TEXT("Assign up to six items across the six outlets on the top-view map to request deliveries from matching dispatch towers. Outlets assigned to the same item share one stock target.\nFits 2×2 foundations, 100 MW (optional wireless power). Drones refuel at the dispatch tower."));
+}
+
+void ASPLogisticsTower::InitializeTower(bool bSupply,bool bFluid)
+{
+    bSender=bSupply;
+    bLiquid=bFluid;
+    RefreshLabels();
     if(!bLiquid)
     {
         Warehouse=CreateDefaultSubobject<UFGInventoryComponent>(TEXT("Warehouse"));
@@ -177,6 +188,10 @@ void ASPLogisticsTower::PreRegisterAllComponents()
 }
 void ASPLogisticsTower::BeginPlay()
 {
+    if (const auto* CDO=Cast<ASPLogisticsTower>(GetClass()->GetDefaultObject())) {
+        mDisplayName=CDO->mDisplayName;
+        mDescription=CDO->mDescription;
+    }
     // Bind ports before the factory starts processing. No changes to any vanilla buildable.
     for(auto& Port:Belts)
     {
@@ -192,7 +207,36 @@ void ASPLogisticsTower::BeginPlay()
     if(GetPowerInfo()) PowerSocket->SetPowerInfo(GetPowerInfo());
     Super::BeginPlay();
     if(GetPowerInfo() && PowerSocket->GetPowerInfo()!=GetPowerInfo()) PowerSocket->SetPowerInfo(GetPowerInfo());
-    if(!HasAuthority()) return;
+    if(!HasAuthority())
+    {
+        // A guest only presents replicated state. Keep bOperational false so no
+        // factory update or conveyor pull can debit an inventory on this side.
+        if(bSender) LoadFuelTypes();
+        InitVisuals();
+        if(auto* Network=GetWorld()->GetSubsystem<USixPortNetwork>()) Network->Join(this);
+        return;
+    }
+    if(GetNetMode()!=NM_Standalone)
+    {
+        SetNetDormancy(DORM_Awake);
+        SetNetUpdateFrequency(5.f);
+        SetMinNetUpdateFrequency(1.f);
+    }
+    if(FilteredReceiver() && OutletFilters.IsEmpty())
+    {
+        // Earlier receivers used a single item on every belt, including drain-only stock.
+        const auto Legacy=OutputKind();
+        OutletFilters.Init(Legacy,SixPort::Bays);
+        if(Legacy)
+        {
+            auto& Rule=StockRequests.AddDefaulted_GetRef();
+            Rule.Item=Legacy;
+            Rule.Target=KindRequested?Target:0;
+        }
+        KindRequested=nullptr;
+        RemainingKind=nullptr;
+        Target=0;
+    }
     Docks.SetNum(SixPort::Bays);
     if(bSender)
     {
@@ -236,18 +280,24 @@ void ASPLogisticsTower::LoadFuelTypes()
 }
 // Every connector needs a valid inventory index. The dispatch side can accept
 // different items, while all six receiver outputs draw from the same 72 slots.
-bool ASPLogisticsTower::Factory_PeekOutput_Implementation(const UFGFactoryConnectionComponent*,TArray<FInventoryItem>& Items,TSubclassOf<UFGItemDescriptor> Filter) const
+TSubclassOf<UFGItemDescriptor> ASPLogisticsTower::OutletItem(const UFGFactoryConnectionComponent* Port) const
+{
+    for(int32 i=0;i<Belts.Num();++i)
+        if(Belts[i].Get()==Port && OutletFilters.IsValidIndex(i)) return OutletFilters[i];
+    return nullptr;
+}
+bool ASPLogisticsTower::Factory_PeekOutput_Implementation(const UFGFactoryConnectionComponent* Port,TArray<FInventoryItem>& Items,TSubclassOf<UFGItemDescriptor> Filter) const
 {
     FScopeLock Guard(&StockLock);
-    const auto Kind=OutputKind();
+    const auto Kind=OutletItem(Port);
     if(bSender || !Warehouse || !Kind || (Filter && Kind!=Filter) || !Running() || Warehouse->GetNumItems(Kind)<1) return false;
     Items.Emplace(Kind);
     return true;
 }
-bool ASPLogisticsTower::Factory_GrabOutput_Implementation(UFGFactoryConnectionComponent*,FInventoryItem& Item,float& Offset,TSubclassOf<UFGItemDescriptor> Filter)
+bool ASPLogisticsTower::Factory_GrabOutput_Implementation(UFGFactoryConnectionComponent* Port,FInventoryItem& Item,float& Offset,TSubclassOf<UFGItemDescriptor> Filter)
 {
     FScopeLock Guard(&StockLock);
-    const auto Kind=OutputKind();
+    const auto Kind=OutletItem(Port);
     if(bSender || !Warehouse || !Kind || (Filter && Kind!=Filter) || !Running() || Warehouse->GetNumItems(Kind)<1) return false;
     Offset=0.f;
     Item=FInventoryItem(Kind);
@@ -331,6 +381,7 @@ void ASPLogisticsTower::UpdateFluidPorts()
 int32 ASPLogisticsTower::StockLimit(TSubclassOf<UFGItemDescriptor> Kind) const
 {
     if(bLiquid) return SixPort::Tank;
+    if(FilteredReceiver() && Kind) return SixPort::ItemLimit(UFGItemDescriptor::GetStackSize(Kind),StockRequests.Num());
     return Kind?SixPort::StorageLimit(false,UFGItemDescriptor::GetStackSize(Kind)):0;
 }
 int32 ASPLogisticsTower::StockOf(TSubclassOf<UFGItemDescriptor> Kind) const
@@ -346,9 +397,40 @@ bool ASPLogisticsTower::AcceptsCargo(TSubclassOf<UFGItemDescriptor> Kind) const
     if(!bLiquid) return Form==EResourceForm::RF_SOLID;
     return Form==EResourceForm::RF_LIQUID || Form==EResourceForm::RF_GAS;
 }
+FSPStockRequest* ASPLogisticsTower::FindRequest(TSubclassOf<UFGItemDescriptor> Kind)
+{
+    return StockRequests.FindByPredicate([Kind](const auto& Rule){return Rule.Item==Kind;});
+}
+bool ASPLogisticsTower::HasRequest(TSubclassOf<UFGItemDescriptor> Kind) const
+{
+    return FilteredReceiver()?StockRequests.ContainsByPredicate([Kind](const auto& Rule){return Rule.Item==Kind;}):KindRequested==Kind;
+}
+bool ASPLogisticsTower::SetOutlet(int32 Index,TSubclassOf<UFGItemDescriptor> Kind)
+{
+    if(!FilteredReceiver() || !HasAuthority() || !OutletFilters.IsValidIndex(Index) || (Kind && !AcceptsCargo(Kind))) return false;
+    const auto Previous=OutletFilters[Index];
+    if(Previous==Kind) return true;
+    bool bRecall=false;
+    {
+        FScopeLock Guard(&StockLock);
+        OutletFilters[Index]=Kind;
+        bRecall=Previous && !OutletFilters.Contains(Previous);
+        if(bRecall) StockRequests.RemoveAll([Previous](const auto& Rule){return Rule.Item==Previous;});
+        if(Kind && !FindRequest(Kind)) StockRequests.AddDefaulted_GetRef().Item=Kind;
+    }
+    if(bRecall)
+        if(auto* Network=GetWorld()->GetSubsystem<USixPortNetwork>()) Network->RecallDeliveriesTo(this,Previous);
+    return true;
+}
 bool ASPLogisticsTower::SetRequest(TSubclassOf<UFGItemDescriptor> Kind)
 {
     if(bSender || Occupied || Incoming || !AcceptsCargo(Kind)) return false;
+    if(FilteredReceiver())
+    {
+        if(!StockRequests.IsEmpty() || OutletFilters.Num()!=SixPort::Bays) return false;
+        for(int32 i=0;i<SixPort::Bays;++i) if(!SetOutlet(i,Kind)) return false;
+        return true;
+    }
     FScopeLock Guard(&StockLock);
     if(Kind!=RemainingKind && (Contents>0 || (Warehouse && !Warehouse->IsEmpty()))) return false;
     if(bLiquid)
@@ -362,6 +444,11 @@ bool ASPLogisticsTower::SetRequest(TSubclassOf<UFGItemDescriptor> Kind)
 }
 void ASPLogisticsTower::CancelRequest()
 {
+    if(FilteredReceiver())
+    {
+        for(int32 i=0;i<OutletFilters.Num();++i) SetOutlet(i,nullptr);
+        return;
+    }
     if(bSender || !KindRequested || !HasAuthority())return;
     if(auto* Network=GetWorld()->GetSubsystem<USixPortNetwork>())Network->RecallDeliveriesTo(this);
     FScopeLock Guard(&StockLock);
@@ -384,7 +471,7 @@ int32 ASPLogisticsTower::Deposit(TSubclassOf<UFGItemDescriptor> Kind,int32 Amoun
 {
     if(!Kind || Amount<=0) return 0;
     FScopeLock Guard(&StockLock);
-    if((!bSender||bLiquid) && KindRequested!=Kind) return 0;
+    if((!bSender||bLiquid) && !HasRequest(Kind)) return 0;
     if(!bLiquid) return Warehouse->AddStack(FInventoryStack(Amount,Kind),true);
     const int32 Added=FMath::Min(Amount,SixPort::Tank-Contents);
     Contents+=Added;
@@ -428,10 +515,32 @@ void ASPLogisticsTower::RecallAll()
     bStopOrders=true;
     for(int32 i=0;i<Fleet.Num();i++) CancelFlight(i);
 }
-bool ASPLogisticsTower::CanDismantle_Implementation() const
+FText ASPLogisticsTower::GetDismantleDisplayName_Implementation(AFGCharacterPlayer* Player) const
 {
-    for(const auto& Trip:Fleet) if(SixPort::IsAway(Trip.Stage()) || Trip.Quantity>0) return false;
-    return Super::CanDismantle_Implementation();
+    const FText Name=Super::GetDismantleDisplayName_Implementation(Player);
+    if(!Fleet.ContainsByPredicate([](const auto& Trip){return Trip.Quantity>0;})) return Name;
+    return FText::Format(Translate(TEXT("{0}（机上货物将丢失）"),TEXT("{0} (onboard cargo will be lost)")),
+        Name.IsEmpty()?mDisplayName:Name);
+}
+void ASPLogisticsTower::Dismantle_Implementation()
+{
+    if(HasAuthority())
+    {
+        // Stop deliveries before the vanilla dismantle animation. This path never
+        // runs for a preview, a save, a level unload or a cancelled dismantle.
+        {
+            FScopeLock Guard(&StockLock);
+            bOperational=false;
+        }
+        if(auto* Network=GetWorld()->GetSubsystem<USixPortNetwork>())
+        {
+            if(!bSender) Network->RecallDeliveriesTo(this);
+            Network->Leave(this);
+        }
+        for(int32 i=0;i<Fleet.Num();++i) MoveAircraft(i,Fleet[i],false);
+        Fleet.Reset(); // Only the sender owns the planes. Fuel was already charged.
+    }
+    Super::Dismantle_Implementation();
 }
 void ASPLogisticsTower::GetDismantleInventoryReturns(TArray<FInventoryStack>& Refund) const
 {
@@ -450,6 +559,6 @@ FText ASPLogisticsTower::GetLookAtDecription_Implementation(AFGCharacterPlayer*,
 }
 void ASPLogisticsTower::OnUse_Implementation(AFGCharacterPlayer* Player,const FUseState&)
 {
-    if(Player && Player->IsLocallyControlled() && HasAuthority()) OpenConsole(Player);
+    if(Player && Player->IsLocallyControlled()) OpenConsole(Player);
 }
 

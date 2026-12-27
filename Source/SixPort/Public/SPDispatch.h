@@ -30,6 +30,24 @@ inline int StorageLimit(bool liquid, int stack)
 {
     return liquid ? Tank : Smaller(Max0(stack), 10000000) * StockSlots;
 }
+inline int ItemLimit(int stack, int types)
+{
+    return Smaller(Max0(stack),10000000) * (StockSlots / (types>0?types:1));
+}
+// Partial stacks are usable only by their own item. Empty slots are shared.
+// Book existing flights first, then new ones against the same free slot count.
+struct SlotBudget
+{
+    int Stack = 1;
+    int Partial = 0;
+    int Space(int freeSlots) const { return Partial+Max0(freeSlots)*Stack; }
+    void Reserve(int amount,int& freeSlots)
+    {
+        const int slots=(Max0(amount-Partial)+Stack-1)/Stack;
+        freeSlots-=slots;
+        Partial+=slots*Stack-amount;
+    }
+};
 inline int FirstFree(unsigned occupied, int count=Bays)
 {
     for(int i=0;i<Smaller(count,Bays);++i) if(!(occupied & (1u<<i))) return i;
